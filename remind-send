@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""remind-send - send one Telegram message with the bot from /etc/remind.env.
+
+Usage: remind-send "text"   or   echo text | remind-send
+Needs TELEGRAM_TOKEN and TELEGRAM_CHAT_ID in /etc/remind.env (or $REMIND_ENV).
+Exits 1 on failure. Standard library only.
+https://github.com/senf-f/tg-remind
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+env = {}
+with open(os.environ.get("REMIND_ENV", "/etc/remind.env")) as fh:
+    for line in fh:
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            env[key.strip()] = value.strip().strip("\"'")
+
+text = " ".join(sys.argv[1:]) or sys.stdin.read()
+request = urllib.request.Request(
+    f"https://api.telegram.org/bot{env['TELEGRAM_TOKEN']}/sendMessage",
+    data=json.dumps({"chat_id": env["TELEGRAM_CHAT_ID"], "text": text[:4000]}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+try:
+    urllib.request.urlopen(request, timeout=15)
+except (urllib.error.URLError, OSError) as err:
+    # never print the URL or the exception text: they can contain the token
+    print(f"remind-send: failed {getattr(err, 'code', '')} {type(err).__name__}", file=sys.stderr)
+    sys.exit(1)

@@ -1,0 +1,68 @@
+#!/bin/bash
+# remind - schedule Telegram reminders from the shell (at + Telegram Bot API).
+# https://github.com/senf-f/tg-remind
+set -euo pipefail
+
+ENV_FILE=${REMIND_ENV:-/etc/remind.env}
+SPOOL=${REMIND_SPOOL:-/var/lib/remind}
+SEND=${REMIND_SEND:-/usr/local/bin/remind-send}
+
+usage() {
+  cat <<'EOF'
+remind - Telegram reminders
+
+  remind "<when>" "text"   schedule; <when> is anything GNU date understands, e.g.
+                           "2026-12-24 18:00", "tomorrow 9:00", "friday 17:30", "now + 2 hours"
+  remind now "text"        send immediately
+  remind -l                list pending reminders
+  remind -r <id>           cancel a reminder (id from remind -l)
+
+Times are in REMIND_TZ from /etc/remind.env (default: the system time zone).
+EOF
+}
+
+# time zone for parsing and showing times
+TZNAME=$(sed -n 's/^REMIND_TZ=//p' "$ENV_FILE" 2>/dev/null | tr -d "\"' " | tail -1)
+[ -n "$TZNAME" ] || TZNAME=$(timedatectl show -p Timezone --value 2>/dev/null || echo UTC)
+
+mkdir -p "$SPOOL"; chmod 700 "$SPOOL"
+
+case "${1:-}" in
+  -l)
+    atq | sort -k1,1n | while read -r id _; do
+      f=$(at -c "$id" 2>/dev/null | sed -n 's/^# remind-file: //p')
+      [ -n "$f" ] && [ -f "$f" ] || continue   # not a remind job
+      when=$(TZ=$TZNAME date -d "@$(basename "$f" | cut -d- -f1)" "+%a %Y-%m-%d %H:%M")
+      printf '%-4s %s  %s\n' "$id" "$when" "$(head -c 70 "$f" | tr '\n' ' ')"
+    done
+    exit 0 ;;
+  -r)
+    [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "usage: remind -r <id>" >&2; exit 1; }
+    f=$(at -c "$2" 2>/dev/null | sed -n 's/^# remind-file: //p')
+    [ -n "$f" ] || { echo "no reminder with id $2" >&2; exit 1; }
+    atrm "$2"; rm -f "$f"; echo "cancelled $2"; exit 0 ;;
+  ""|-h|--help)
+    usage; exit 1 ;;
+esac
+
+when=$1; shift
+[ -n "$*" ] || { echo "no text given" >&2; usage >&2; exit 1; }
+text="⏰ $*"
+
+if [ "$when" = now ]; then
+  "$SEND" "$text"; echo "sent"; exit 0
+fi
+
+epoch=$(TZ=$TZNAME date -d "$when" +%s 2>/dev/null) || { echo "can't parse time: $when" >&2; exit 1; }
+[ "$epoch" -gt "$(date +%s)" ] || { echo "time is in the past: $(TZ=$TZNAME date -d "@$epoch")" >&2; exit 1; }
+
+# the text goes to a file, so any characters are safe inside the at job
+f="$SPOOL/$epoch-$RANDOM$RANDOM.txt"
+printf '%s' "$text" > "$f"; chmod 600 "$f"
+# at -t reads local time of this process; format the timestamp in that same zone
+at -t "$(date -d "@$epoch" +%Y%m%d%H%M)" 2>/dev/null <<EOF
+# remind-file: $f
+for i in 1 2 3 4 5; do "$SEND" < "$f" && break; sleep 120; done
+rm -f "$f"
+EOF
+echo "reminder set for $(TZ=$TZNAME date -d "@$epoch" "+%a %Y-%m-%d %H:%M %Z")"
